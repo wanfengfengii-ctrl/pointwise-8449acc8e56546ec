@@ -1,0 +1,8 @@
+{
+  "title": "社区公益讲座",
+  "language_pair": ["zh", "en"],
+  "questions": [
+    {"question": "签到点在哪", "answer": "入口旁", "clarification": "指东厅还是西厅", "reply": "西厅入口旁", "translation": "By the west hall entrance"},
+    {"question": "资料几点发", "answer": "四点发", "translation": "Handouts at four"}
+  ]
+}
