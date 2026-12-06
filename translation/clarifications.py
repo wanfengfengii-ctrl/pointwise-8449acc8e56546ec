@@ -41,6 +41,9 @@ def get_clarification(db, session_id, question_id):
 
 def request_clarification(db, session_id, question_id, original_answer_id, request_id, text, publication_for):
     with translation_transaction(db):
+        from translation.clause_drafts import has_received_draft
+        if has_received_draft(db, session_id, question_id):
+            raise ApiError(409, 'wrong_source')
         old = db.execute('SELECT * FROM translation_clarifications WHERE request_id = ?',
                          (request_id,)).fetchone()
         if old is not None:

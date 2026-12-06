@@ -7,7 +7,10 @@ from closing.issue import install_close_requests, request_close
 from closing.lookup import get_booklet_by_close_request, get_booklet_by_number
 from host.answers import install_answers, submit_answer
 from host.clarifications import install_accepted_clarifications
-from host.handoff import deliver_answer, receive_clarification
+from host.drafts import (draft_payload, find_edit_receipt, get_draft, has_clause_answer,
+                         install_clause_drafts, submit_clause_edit)
+from host.handoff import (current_clause_draft, deliver_answer, deliver_draft,
+                          receive_clarification, reserve_clause_edit)
 from host.queue import next_work
 from host.store import connect_host_store, host_transaction
 from intake.admission import admit_question
@@ -17,7 +20,8 @@ from intake.session import get_session, install_sessions, open_session
 from reading.article import make_reader_article
 from reading.cursors import install_cursors
 from reading.feed import read_feed
-from wire import ApiError, JsonRequestHandler, answer_turn, payload, post, text
+from wire import (ApiError, JsonRequestHandler, answer_turn, clause_list, non_negative_int,
+                  payload, post, text)
 
 
 def initialize_host_database(path):
@@ -26,6 +30,7 @@ def initialize_host_database(path):
         install_questions(db)
         install_intake_receipts(db)
         install_answers(db)
+        install_clause_drafts(db)
         install_accepted_clarifications(db)
         install_booklets(db)
         install_close_requests(db)
@@ -36,6 +41,41 @@ class HostRequestHandler(JsonRequestHandler):
     def publications_for(self, session_id):
         data = post(self.server.peer, '/internal/publications', {'session_id': session_id})
         return data['publications']
+
+    def _submit_answer(self, db, data):
+        session_id = text(data, 'session_id')
+        question_id = text(data, 'question_id')
+        request_id = text(data, 'request_id')
+        turn = answer_turn(data)
+        if 'clauses' in data and 'text' in data:
+            raise ApiError(400, 'expected_one_answer_key')
+        if 'clauses' in data:
+            clauses = clause_list(data, 'clauses')
+            receipt, draft = submit_answer(db, session_id, question_id, turn, request_id,
+                                           None, clauses=clauses)
+            return {'draft_id': draft.draft_id, 'receipt_id': receipt.receipt_id}, draft
+        receipt, draft = submit_answer(db, session_id, question_id, turn, request_id,
+                                       text(data, 'text'))
+        return payload(receipt), draft
+
+    def _answer_edit(self, db, data):
+        session_id = text(data, 'session_id')
+        question_id = text(data, 'question_id')
+        request_id = text(data, 'request_id')
+        base_draft_id = text(data, 'draft_id')
+        index = non_negative_int(data, 'index')
+        delete_count = non_negative_int(data, 'delete_count')
+        if 'insert' not in data or not isinstance(data['insert'], list):
+            raise ApiError(400, 'invalid_insert')
+        insert = clause_list(data, 'insert') if data['insert'] else []
+        get_session(db, session_id)
+        if has_clause_answer(db, session_id, question_id) is False:
+            raise ApiError(404, 'unknown_draft')
+        if find_edit_receipt(db, request_id) is None:
+            reserve_clause_edit(self.server.peer, session_id, question_id, request_id)
+        draft = submit_clause_edit(db, session_id, question_id, base_draft_id,
+                                   index, delete_count, insert, request_id)
+        return {'draft_id': draft.draft_id, 'receipt_id': draft.receipt_id}, draft
 
     def dispatch(self, path, data):
         with closing(connect_host_store(self.server.database)) as db:
@@ -50,7 +90,23 @@ class HostRequestHandler(JsonRequestHandler):
                 return payload(get_booklet_by_close_request(db, text(data, 'request_id')))
             if path == '/internal/clarifications':
                 return payload(receive_clarification(db, data))
-            if path not in ('/ask', '/next', '/answer', '/delivery/answer', '/close', '/feed', '/article'):
+            if path == '/internal/clause-drafts':
+                session_id = text(data, 'session_id')
+                question_id = text(data, 'question_id')
+                draft_id = text(data, 'draft_id')
+                draft = get_draft(db, draft_id)
+                if draft is None or (draft.session_id, draft.question_id) != (session_id, question_id):
+                    raise ApiError(404, 'unknown_draft')
+                return draft_payload(draft)
+            if path == '/internal/current-clause-draft':
+                session_id = text(data, 'session_id')
+                question_id = text(data, 'question_id')
+                draft = current_clause_draft(db, session_id, question_id)
+                if draft is None:
+                    raise ApiError(404, 'unknown_draft')
+                return draft_payload(draft)
+            if path not in ('/ask', '/next', '/answer', '/answer-edit', '/delivery/answer',
+                            '/close', '/feed', '/article'):
                 raise ApiError(404, 'unknown_route')
             session_id = text(data, 'session_id')
             if path == '/ask':
@@ -59,12 +115,27 @@ class HostRequestHandler(JsonRequestHandler):
                 with host_transaction(db, write=False):
                     return {'item': payload(next_work(db, session_id))}
             if path == '/answer':
-                receipt = submit_answer(db, session_id, text(data, 'question_id'), answer_turn(data),
-                                        text(data, 'request_id'), text(data, 'text'))
-                deliver_answer(db, self.server.peer, session_id, receipt.answer.answer_id)
-                return payload(receipt)
+                result, _draft = self._submit_answer(db, data)
+                answer_id = text(data, 'question_id') + '/A' + str(answer_turn(data))
+                deliver_answer(db, self.server.peer, session_id, answer_id)
+                return result
+            if path == '/answer-edit':
+                result, draft = self._answer_edit(db, data)
+                try:
+                    delivery = deliver_draft(db, self.server.peer, draft)
+                except ApiError as exc:
+                    if exc.status != 503:
+                        raise
+                    raise ApiError(202, 'handoff_pending') from exc
+                if delivery['status'] != 'delivered':
+                    raise ApiError(202, 'handoff_pending')
+                return result
             if path == '/delivery/answer':
-                return deliver_answer(db, self.server.peer, session_id, text(data, 'answer_id'))
+                answer_id = text(data, 'answer_id')
+                draft = get_draft(db, answer_id + '/D1')
+                if draft is not None:
+                    return deliver_draft(db, self.server.peer, draft)
+                return deliver_answer(db, self.server.peer, session_id, answer_id)
             if path == '/close':
                 return payload(request_close(db, session_id, text(data, 'request_id'), self.publications_for))
             if path == '/feed':

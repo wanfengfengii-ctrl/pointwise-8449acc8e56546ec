@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+from translation.clause_drafts import parse_draft_delivery, store_received_draft
 from translation.store import translation_transaction
 from wire import ApiError, answer_turn, text
 
@@ -59,6 +60,8 @@ def receive_answer(db, data, clarification_for):
         if old is not None:
             if old != answer:
                 raise ApiError(409, 'answer_delivery_conflict')
+            if data.get('clause_draft') is not None:
+                store_received_draft(db, parse_draft_delivery(data['clause_draft']))
             return old
         if answer.turn == 2:
             clarification = clarification_for(db, answer.session_id, answer.question_id)
@@ -71,4 +74,6 @@ def receive_answer(db, data, clarification_for):
                 raise ApiError(409, 'wrong_source')
         db.execute('INSERT INTO received_answers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                    tuple(getattr(answer, field) for field in ReceivedAnswer.__dataclass_fields__))
+        if data.get('clause_draft') is not None:
+            store_received_draft(db, parse_draft_delivery(data['clause_draft']))
         return answer

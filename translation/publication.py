@@ -70,6 +70,9 @@ def _render_selected(db, session_id, question_id, answer_id, translated):
 
 def publish_answer(db, session_id, question_id, answer_id, request_id, translated):
     with translation_transaction(db):
+        from translation.clause_drafts import has_received_draft
+        if has_received_draft(db, session_id, question_id):
+            raise ApiError(409, 'wrong_source')
         old = db.execute('SELECT * FROM publications WHERE request_id = ?', (request_id,)).fetchone()
         if old is not None:
             publication = _publication(old)
@@ -93,8 +96,50 @@ def list_ready_publications(db, session_id):
     rows = db.execute('''SELECT a.question_id, a.answer_id, a.turn FROM received_answers a
         LEFT JOIN translation_clarifications c ON c.question_id = a.question_id
         LEFT JOIN publications p ON p.question_id = a.question_id
-        WHERE a.session_id = ? AND p.question_id IS NULL
+        LEFT JOIN received_drafts d ON d.question_id = a.question_id
+        LEFT JOIN clause_publications cp ON cp.question_id = a.question_id
+        WHERE a.session_id = ? AND p.question_id IS NULL AND d.question_id IS NULL
+          AND cp.question_id IS NULL
           AND ((a.turn = 1 AND c.clarification_id IS NULL)
                OR (a.turn = 2 AND a.clarification_id = c.clarification_id))
         ORDER BY a.question_id''', (session_id,))
     return [dict(row) for row in rows]
+
+
+def list_all_publication_payloads(db, session_id):
+    whole = []
+    for publication in list_publications(db, session_id):
+        whole.append({
+            'session_id': publication.session_id,
+            'question_id': publication.question_id,
+            'publish_seq': publication.publish_seq,
+            'publication_id': publication.publication_id,
+            'entry': payload(publication.entry),
+            'receipt_id': publication.receipt_id,
+        })
+    from translation.clause_publication import list_clause_publications
+    clause = [{'session_id': item.session_id, 'question_id': item.question_id,
+               'publish_seq': item.publish_seq, 'publication_id': item.publication_id,
+               'entry': item.entry, 'receipt_id': item.receipt_id}
+              for item in list_clause_publications(db, session_id)]
+    return sorted(whole + clause, key=lambda item: item['publish_seq'])
+
+
+def find_any_publication(db, session_id, question_id):
+    publication = find_publication(db, session_id, question_id)
+    if publication is not None:
+        return {
+            'session_id': publication.session_id,
+            'question_id': publication.question_id,
+            'publish_seq': publication.publish_seq,
+            'publication_id': publication.publication_id,
+            'entry': payload(publication.entry),
+            'receipt_id': publication.receipt_id,
+        }
+    from translation.clause_publication import find_clause_publication
+    clause = find_clause_publication(db, session_id, question_id)
+    if clause is None:
+        return None
+    return {'session_id': clause.session_id, 'question_id': clause.question_id,
+            'publish_seq': clause.publish_seq, 'publication_id': clause.publication_id,
+            'entry': clause.entry, 'receipt_id': clause.receipt_id}

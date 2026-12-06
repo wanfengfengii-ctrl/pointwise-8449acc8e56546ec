@@ -35,6 +35,33 @@ def answer_turn(data):
     return value
 
 
+def non_negative_int(data, key):
+    value = data.get(key)
+    if type(value) is not int or value < 0:
+        raise ApiError(400, 'invalid_' + key)
+    return value
+
+
+def clause_list(data, key):
+    value = data.get(key)
+    if not isinstance(value, list) or not value:
+        raise ApiError(400, 'invalid_' + key)
+    checked = []
+    for clause in value:
+        if not isinstance(clause, str) or not clause.strip():
+            raise ApiError(400, 'invalid_' + key)
+        try:
+            clause.encode('utf-8')
+        except UnicodeEncodeError as exc:
+            raise ApiError(400, 'invalid_' + key) from exc
+        checked.append(clause)
+    return checked
+
+
+def pending(code='handoff_pending'):
+    return ApiError(202, code)
+
+
 def payload(value):
     return asdict(value) if value is not None else None
 
